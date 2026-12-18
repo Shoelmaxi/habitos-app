@@ -1,13 +1,15 @@
 import {
-  emptyDoc, merge, canon, normalize, isDone, mark, unmark, addHabit, editHabit, deleteHabit,
+  addDays, isoWeekday, emptyDoc, merge, canon, normalize, isDone, mark, unmark, addHabit, editHabit, deleteHabit,
   isScheduled, streak, week7, visibleHabits, todayStr, validTime,
 } from "./core.js";
-import { syncDoc } from "./sync.js";
+import { syncDoc, checkRepo } from "./sync.js";
 
 const KEY_DOC = "habitos.doc";
 const KEY_CFG = "habitos.config";
 const KEY_LAST = "habitos.lastSyncOk";
 const DAY_LABELS = ["L", "M", "X", "J", "V", "S", "D"];
+const WEEKDAYS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+const DAY_STATE_ES = { done: "hecho", missed: "perdido", off: "no tocaba" };
 const TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 
 const root = document.getElementById("app");
@@ -66,12 +68,13 @@ function change(newDoc) {
 function scheduleSync(ms) {
   if (!state.cfg) return;
   clearTimeout(state.timer);
-  state.timer = setTimeout(sync, ms);
+  state.timer = setTimeout(() => sync(), ms);
 }
 
-async function sync() {
+async function sync({ keepalive = false } = {}) {
   if (!state.cfg) return;
   clearTimeout(state.timer);
+  state.timer = null;
   if (state.syncing) {
     state.rerun = true;
     return;
@@ -86,7 +89,7 @@ async function sync() {
   renderStatus();
   const sent = state.doc;
   try {
-    const r = await syncDoc({ repo: state.cfg.repo, token: state.cfg.token, doc: sent });
+    const r = await syncDoc({ repo: state.cfg.repo, token: state.cfg.token, doc: sent, keepalive });
     state.doc = merge(state.doc, r.doc);
     saveDoc();
     state.lastOk = Date.now();
@@ -101,13 +104,19 @@ async function sync() {
       state.status = "error";
       state.statusMsg = e.message || "Error de sincronización";
     }
+  } finally {
+    state.syncing = false;
+    renderStatus();
   }
-  state.syncing = false;
-  renderStatus();
   if (state.rerun) {
     state.rerun = false;
     if (state.status === "idle") scheduleSync(500);
   }
+}
+
+// Al ocultar la app: si hay un sync programado, subirlo ya.
+function flushPending() {
+  if (state.timer && state.cfg) sync({ keepalive: true });
 }
 
 function ago() {
@@ -123,17 +132,20 @@ function ago() {
 function renderStatus() {
   const bar = document.getElementById("status");
   if (!bar) return;
-  let text, err = false;
+  let text, cls = "";
   if (state.status === "token") {
-    text = "Token inválido o caducado — toca para arreglar";
-    err = true;
+    text = "⚠ TOKEN CADUCADO — SIN SYNC";
+    cls = "error";
   } else if (state.status === "syncing") text = "Sincronizando…";
-  else if (state.status === "pending" || !navigator.onLine) text = "Pendiente (sin conexión)";
-  else if (state.status === "error") {
-    text = `Error: ${state.statusMsg}`;
-    err = true;
+  else if (state.status === "pending" || !navigator.onLine) {
+    text = "○ Cambios sin subir";
+    cls = "pending";
+  } else if (state.status === "error") {
+    // los mensajes de SyncError ya vienen en español y específicos
+    text = `⚠ ${state.statusMsg}`;
+    cls = "error";
   } else text = ago();
-  bar.className = err ? "error" : "";
+  bar.className = cls;
   bar.replaceChildren(h("span", { text }));
   if (state.status !== "token") bar.append(h("span", { class: "sync-now", text: "Sincronizar" }));
 }
@@ -184,10 +196,21 @@ function habitRow(hb, scheduledToday) {
   const meta = h("div", { class: "habit-meta" },
     hb.time ? h("span", { text: hb.time }) : null,
     h("span", { text: `🔥 ${st} ${st === 1 ? "día" : "días"}` }),
-    h("span", { class: "dots" }, week7(state.doc, hb.id, state.today).map((s) => h("i", { class: `dot ${s}` }))));
+    dotsFor(hb.id));
   const body = h("button", { class: "habit-body", type: "button", onclick: () => openEditor(hb) },
     h("div", { class: "habit-name", text: hb.name }), meta);
   return h("li", { class: `habit${done ? " done" : ""}${scheduledToday ? "" : " off"}` }, check, body);
+}
+
+function dotsFor(habitId) {
+  const states = week7(state.doc, habitId, state.today);
+  const wrap = h("span", { class: "dots", role: "group", "aria-label": "Últimos 7 días" });
+  states.forEach((st, i) => {
+    const date = addDays(state.today, i - 6);
+    const label = `${WEEKDAYS[isoWeekday(date) - 1]} ${Number(date.slice(8))}: ${DAY_STATE_ES[st]}`;
+    wrap.append(h("span", { class: `dot ${st}`, role: "img", title: label, "aria-label": label }));
+  });
+  return wrap;
 }
 
 function onStatusTap() {
@@ -270,6 +293,7 @@ function renderSetup(prefill = state.cfg) {
   const repo = h("input", { type: "text", id: "s-repo", placeholder: "usuario/nombre", autocomplete: "off", autocapitalize: "none", spellcheck: "false", value: prefill ? prefill.repo : "" });
   const token = h("input", { type: "password", id: "s-token", autocomplete: "off", value: prefill ? prefill.token : "" });
   const err = h("div", { class: "err" });
+  const saveBtn = h("button", { class: "btn primary", type: "button", text: "Guardar y sincronizar", onclick: save });
   const form = h("div", {},
     h("header", {}, h("h1", { text: "Configuración" })),
     h("div", { class: "help" },
@@ -284,12 +308,24 @@ function renderSetup(prefill = state.cfg) {
     err,
     h("div", { class: "actions" },
       state.cfg ? h("button", { class: "btn", type: "button", text: "Cancelar", onclick: render }) : null,
-      h("button", { class: "btn primary", type: "button", text: "Guardar y sincronizar", onclick: save })));
-  function save() {
+      saveBtn));
+  async function save() {
     const r = repo.value.trim();
     const t = token.value.trim();
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(r)) return (err.textContent = "El repositorio debe tener la forma usuario/nombre.");
     if (!t) return (err.textContent = "Pega el token.");
+    err.textContent = "";
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Validando…";
+    let check;
+    try {
+      check = await checkRepo({ repo: r, token: t });
+    } catch (e) {
+      check = { ok: false, msg: "Sin conexión: no se pudo validar" };
+    }
+    saveBtn.disabled = false;
+    saveBtn.textContent = "Guardar y sincronizar";
+    if (!check.ok) return (err.textContent = check.msg);
     state.cfg = { repo: r, token: t };
     localStorage.setItem(KEY_CFG, JSON.stringify(state.cfg));
     state.status = "idle";
@@ -321,6 +357,10 @@ function start() {
       sync();
     }
   });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushPending();
+  });
+  window.addEventListener("pagehide", flushPending);
   window.addEventListener("online", () => sync());
   window.addEventListener("offline", renderStatus);
   setInterval(() => {
