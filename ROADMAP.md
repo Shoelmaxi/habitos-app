@@ -1,6 +1,7 @@
 # Hoja de ruta
 
 ## Fase 2 — antes de ponerle hora al aviso
+- Flush al ocultar la app: hoy es best-effort (usa `keepalive` en el GET y en el PUT si cabe en 64 KB). Si no llega a subir, los datos quedan a salvo en local y suben al reabrir. Mejora futura: PUT directo con el `sha` cacheado, sin GET previo.
 - Pull fresco antes de notificar (no avisar con datos viejos).
 - Deduplicación persistida en disco (no repetir avisos tras reiniciar).
 - Aviso único cuando pasen más de 24 h sin sincronizar.

@@ -57,7 +57,9 @@ forma canónica es igual. El archivo remoto se escribe en forma canónica.
    responde 404, es falta de acceso, no un remoto vacío).
    Si el remoto no parsea, está vacío, tiene forma inválida (raíz que no es objeto, `habits` ausente, o
    `habits`/`marks`/`removed` que no son objetos) o su `version` numérica es > 2 → NO escribir (sin PUT),
-   no tocar el local y mostrar el error.
+   no tocar el local y mostrar el error. Si la respuesta trae `content` vacío con `size` > 0 (o
+   `encoding` = `"none"`), el archivo supera 1 MB y la API no lo entrega: tampoco se escribe (ver Capacidad).
+   Un `content` vacío con `size` 0 es un archivo de 0 bytes, es decir, un remoto vacío/dañado.
 2. `m = merge(local, remoto)`.
 3. Si `canon(m) != canon(remoto)` → PUT con `content` = base64(UTF-8(canon(m))), `sha` (si había),
    `message` = `"sync: <dispositivo>"`. Solo se escribe si hubo cambios.

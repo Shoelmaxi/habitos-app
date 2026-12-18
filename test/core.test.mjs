@@ -241,7 +241,7 @@ for (const [nombre, texto] of [
 ]) {
   t(`sync: remoto dañado (${nombre}) no hace PUT`, async () => {
     const f = fakeFetch(() => remoteFile(texto));
-    await rejectsKind(run(f), "remoto", /dañado: no se sobrescribe/);
+    await rejectsKind(run(f), "remoto", /dañado: no se sobrescribe\. Corrígelo o bórralo en el repo de datos/);
     assert.equal(puts(f).length, 0);
   });
 }
@@ -267,6 +267,48 @@ t("sync: límite con Retry-After y con x-ratelimit-reset calcula minutos", async
   assert.equal(retryMinutes(resp(429, {})), null);
 });
 
+t("sync: límite secundario (retry-after, mensaje rate limit) -> limite", async () => {
+  await rejectsKind(run(fakeFetch(() => resp(403, {}, { "retry-after": "60" }))), "limite", /reintento en 1 min/);
+  await rejectsKind(
+    run(fakeFetch(() => resp(403, { message: "You have exceeded a secondary rate limit." }))), "limite");
+  // también en el PUT
+  const f = fakeFetch((url, opts) =>
+    opts.method === "PUT" ? resp(403, { message: "secondary rate limit" }) : remoteFile(canon(emptyDoc())));
+  await rejectsKind(run(f), "limite");
+});
+
+t("sync: 403 con otro mensaje sigue siendo token", async () => {
+  await rejectsKind(run(fakeFetch(() => resp(403, { message: "Resource not accessible by personal access token" }))), "token");
+});
+
+t("sync: archivo > 1 MB (content vacío, size > 0 o encoding none) -> capacidad, sin PUT", async () => {
+  for (const body of [{ content: "", size: 1500000, sha: "s" }, { encoding: "none", sha: "s" }, { size: 2000000, sha: "s" }]) {
+    const f = fakeFetch(() => resp(200, body));
+    await rejectsKind(run(f), "capacidad", /supera 1 MB: no se sobrescribe/);
+    assert.equal(puts(f).length, 0);
+  }
+});
+
+t("sync: archivo de 0 bytes (content vacío, size 0) sigue siendo remoto dañado", async () => {
+  const f = fakeFetch(() => resp(200, { content: "", size: 0, encoding: "base64", sha: "s" }));
+  await rejectsKind(run(f), "remoto");
+  assert.equal(puts(f).length, 0);
+});
+
+t("sync: keepalive también en los GET cuando se pide", async () => {
+  const f = fakeFetch((url, opts) => {
+    if (opts.method === "PUT") return resp(201, {});
+    return url.endsWith("/contents/habitos.json") ? resp(404, {}) : resp(200, {});
+  });
+  await run(f, { keepalive: true });
+  const gets = f.calls.filter((c) => c.opts.method !== "PUT");
+  assert.equal(gets.length, 2);
+  for (const g of gets) assert.equal(g.opts.keepalive, true);
+  const f2 = fakeFetch((url, opts) => (opts.method === "PUT" ? resp(200, {}) : remoteFile(canon(emptyDoc()))));
+  await run(f2);
+  assert.equal(f2.calls[0].opts.keepalive, undefined);
+});
+
 t("sync: 403 sin ratelimit y 401 -> token", async () => {
   await rejectsKind(run(fakeFetch(() => resp(403, {}))), "token");
   await rejectsKind(run(fakeFetch(() => resp(403, {}, { "x-ratelimit-remaining": "42" }))), "token");
@@ -286,7 +328,7 @@ t("sync: 404 del archivo + repo 200 -> remoto vacío y se escribe", async () => 
 
 t("sync: 404 del archivo + repo 404 -> sinacceso, sin PUT", async () => {
   const f = fakeFetch(() => resp(404, {}));
-  await rejectsKind(run(f), "sinacceso", /Sin acceso al repo de datos/);
+  await rejectsKind(run(f), "sinacceso", /Sin acceso al repo: revisa el nombre \(usuario\/repo\) y los permisos del token/);
   assert.equal(puts(f).length, 0);
 });
 
@@ -311,7 +353,7 @@ t("sync: keepalive solo con cuerpo < 64 KB", async () => {
 
 t("classifyRepoCheck", () => {
   assert.deepEqual(classifyRepoCheck(401, {}), { ok: false, msg: "Token inválido" });
-  assert.equal(classifyRepoCheck(404, {}).msg, "El token no tiene acceso a ese repo");
+  assert.equal(classifyRepoCheck(404, {}).msg, "Sin acceso al repo: revisa el nombre (usuario/repo) y los permisos del token");
   assert.equal(classifyRepoCheck(200, { permissions: { push: false } }).msg, "El token es de solo lectura");
   assert.equal(classifyRepoCheck(200, { permissions: { push: true } }).ok, true);
   assert.equal(classifyRepoCheck(200, {}).ok, true);

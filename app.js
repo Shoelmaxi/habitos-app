@@ -24,6 +24,7 @@ const state = {
   syncing: false,
   rerun: false,
   timer: null,
+  saveSeq: 0, // invalida un 'Validando…' en vuelo si se cancela o se cierra el formulario
 };
 
 function loadJSON(k, def) {
@@ -110,7 +111,11 @@ async function sync({ keepalive = false } = {}) {
   }
   if (state.rerun) {
     state.rerun = false;
-    if (state.status === "idle") scheduleSync(500);
+    if (state.status === "idle") {
+      // oculta: los temporizadores se estrangulan, así que se sube ya (best-effort)
+      if (document.visibilityState === "hidden") sync({ keepalive: true });
+      else scheduleSync(500);
+    }
   }
 }
 
@@ -147,11 +152,12 @@ function renderStatus() {
   } else text = ago();
   bar.className = cls;
   bar.replaceChildren(h("span", { text }));
-  if (state.status !== "token") bar.append(h("span", { class: "sync-now", text: "Sincronizar" }));
+  bar.append(h("span", { class: "sync-now", text: state.status === "token" ? "Tocar para arreglar" : "Sincronizar" }));
 }
 
 // ---- vistas ----
 function render() {
+  state.saveSeq++; // reconstruir la vista descarta cualquier 'Validando…' en vuelo
   if (!state.cfg) return renderSetup();
   const today = state.today;
   const habits = visibleHabits(state.doc);
@@ -315,6 +321,7 @@ function renderSetup(prefill = state.cfg) {
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(r)) return (err.textContent = "El repositorio debe tener la forma usuario/nombre.");
     if (!t) return (err.textContent = "Pega el token.");
     err.textContent = "";
+    const seq = ++state.saveSeq;
     saveBtn.disabled = true;
     saveBtn.textContent = "Validando…";
     let check;
@@ -323,6 +330,7 @@ function renderSetup(prefill = state.cfg) {
     } catch (e) {
       check = { ok: false, msg: "Sin conexión: no se pudo validar" };
     }
+    if (seq !== state.saveSeq) return; // cancelado o reemplazado mientras validaba
     saveBtn.disabled = false;
     saveBtn.textContent = "Guardar y sincronizar";
     if (!check.ok) return (err.textContent = check.msg);

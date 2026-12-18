@@ -22,7 +22,7 @@ guardan solo en el teléfono (`localStorage`).
 5. Genera el token, cópialo y pégalo en la app junto con el repositorio (`usuario/nombre`).
 
 Cuando el token caduque o deje de valer, la barra de sincronización se invierte (fondo oscuro, borde grueso)
-("⚠ TOKEN CADUCADO — SIN SYNC"). Toca la barra, crea un token nuevo y pégalo.
+("⚠ TOKEN CADUCADO — SIN SYNC", con "Tocar para arreglar"). Toca la barra, crea un token nuevo y pégalo.
 
 ## Validación del token
 

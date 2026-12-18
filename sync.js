@@ -10,7 +10,7 @@ export const KEEPALIVE_MAX = 65536; // bytes: tope de fetch con keepalive
 export class SyncError extends Error {
   constructor(kind, message) {
     super(message);
-    this.kind = kind; // "token" | "red" | "http" | "version" | "remoto" | "limite" | "sinacceso"
+    this.kind = kind; // "token" | "red" | "http" | "version" | "remoto" | "limite" | "sinacceso" | "capacidad"
   }
 }
 
@@ -58,8 +58,14 @@ export function retryMinutes(res, now = Date.now()) {
   return null;
 }
 
-function checkAuth(res, now) {
-  const limited = res.status === 429 || (res.status === 403 && hdr(res, "x-ratelimit-remaining") === "0");
+// json: cuerpo de la respuesta de error (o null). Un 403 es límite (primario o secundario) si trae
+// x-ratelimit-remaining 0, retry-after, o un mensaje con "rate limit"; si no, es token.
+function checkAuth(res, now, json = null) {
+  const msg = json && typeof json.message === "string" ? json.message : "";
+  const limited =
+    res.status === 429 ||
+    (res.status === 403 &&
+      (hdr(res, "x-ratelimit-remaining") === "0" || hdr(res, "retry-after") !== null || msg.includes("rate limit")));
   if (limited) {
     const min = retryMinutes(res, now);
     throw new SyncError(
@@ -79,7 +85,11 @@ async function call(f, url, opts, timeoutMs, readJson) {
   try {
     const res = await f(url, { ...opts, signal: ctl.signal });
     let json = null;
-    if (readJson && res.ok) json = await res.json();
+    if (res.ok) {
+      if (readJson) json = await res.json();
+    } else {
+      try { json = await res.json(); } catch (e) { json = null; }
+    }
     return { res, json };
   } catch (e) {
     if (ctl.signal.aborted) throw new SyncError("red", "Sin conexión (tiempo agotado)");
@@ -89,7 +99,8 @@ async function call(f, url, opts, timeoutMs, readJson) {
   }
 }
 
-const BAD_REMOTE = "habitos.json remoto dañado: no se sobrescribe";
+const BAD_REMOTE = "habitos.json remoto dañado: no se sobrescribe. Corrígelo o bórralo en el repo de datos";
+const NO_ACCESS = "Sin acceso al repo: revisa el nombre (usuario/repo) y los permisos del token";
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 // Valida el JSON crudo del remoto antes de normalizar. Lanza SyncError.
@@ -112,19 +123,24 @@ export function parseRemote(text) {
   return normalize(raw);
 }
 
-async function fetchRemote(url, repoUrl, token, f, timeoutMs, now) {
+async function fetchRemote(url, repoUrl, token, f, timeoutMs, now, keepalive = false) {
   const opts = { headers: headers(token), cache: "no-store" };
+  if (keepalive) opts.keepalive = true; // GET sin cuerpo: siempre cabe
   const { res, json: j } = await call(f, url, opts, timeoutMs, true);
-  checkAuth(res, now);
+  checkAuth(res, now, j);
   if (res.status === 404) {
     // ¿falta el archivo (remoto vacío) o no hay acceso al repo?
     const r2 = await call(f, repoUrl, opts, timeoutMs, false);
-    checkAuth(r2.res, now);
-    if (r2.res.status === 404) throw new SyncError("sinacceso", "Sin acceso al repo de datos");
+    checkAuth(r2.res, now, r2.json);
+    if (r2.res.status === 404) throw new SyncError("sinacceso", NO_ACCESS);
     if (!r2.res.ok) throw new SyncError("http", `Error ${r2.res.status} al leer`);
     return { doc: emptyDoc(), sha: null };
   }
   if (!res.ok) throw new SyncError("http", `Error ${res.status} al leer`);
+  // content vacío con tamaño > 0 (o encoding "none") = archivo > 1 MB: la API no lo entrega
+  if (j && !j.content && (j.encoding === "none" || j.size > 0)) {
+    throw new SyncError("capacidad", "habitos.json supera 1 MB: no se sobrescribe (ver ROADMAP)");
+  }
   let text;
   try {
     text = b64decode((j && j.content) || "");
@@ -142,7 +158,7 @@ export function canKeepalive(bodyStr) {
 // Clasifica la respuesta de GET repos/{repo} al validar un token.
 export function classifyRepoCheck(status, json) {
   if (status === 401) return { ok: false, msg: "Token inválido" };
-  if (status === 404) return { ok: false, msg: "El token no tiene acceso a ese repo" };
+  if (status === 404) return { ok: false, msg: NO_ACCESS };
   if (status === 200) {
     if (json && json.permissions && json.permissions.push === false) {
       return { ok: false, msg: "El token es de solo lectura" };
@@ -170,7 +186,7 @@ export async function syncDoc({
   const repoUrl = `${API}/repos/${repo}`;
   const url = `${repoUrl}/contents/${PATH}`;
   for (let attempt = 0; ; attempt++) {
-    const remote = await fetchRemote(url, repoUrl, token, fetchFn, timeoutMs, now);
+    const remote = await fetchRemote(url, repoUrl, token, fetchFn, timeoutMs, now, keepalive);
     const m = merge(doc, remote.doc);
     if (canon(m) === canon(remote.doc)) return { doc: m, wrote: false };
     const body = { message: "sync: telefono", content: b64encode(canon(m)) };
@@ -183,8 +199,8 @@ export async function syncDoc({
       cache: "no-store",
     };
     if (keepalive && canKeepalive(bodyStr)) opts.keepalive = true;
-    const { res } = await call(fetchFn, url, opts, timeoutMs, false);
-    checkAuth(res, now);
+    const { res, json: pj } = await call(fetchFn, url, opts, timeoutMs, false);
+    checkAuth(res, now, pj);
     if (res.ok) return { doc: m, wrote: true };
     if ((res.status === 409 || res.status === 422) && attempt < DELAYS.length) {
       await sleep(DELAYS[attempt]);
