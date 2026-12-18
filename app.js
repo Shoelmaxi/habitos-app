@@ -24,7 +24,8 @@ const state = {
   syncing: false,
   rerun: false,
   timer: null,
-  saveSeq: 0, // invalida un 'Validando…' en vuelo si se cancela o se cierra el formulario
+  saveSeq: 0, // invalida un 'Validando…' en vuelo si se cancela el formulario
+  inSetup: false, // formulario de configuración abierto (con config previa): no se repinta encima
 };
 
 function loadJSON(k, def) {
@@ -157,8 +158,8 @@ function renderStatus() {
 
 // ---- vistas ----
 function render() {
-  state.saveSeq++; // reconstruir la vista descarta cualquier 'Validando…' en vuelo
   if (!state.cfg) return renderSetup();
+  if (state.inSetup) return; // una sync de fondo no debe cerrar el formulario abierto
   const today = state.today;
   const habits = visibleHabits(state.doc);
   const due = habits.filter((x) => isScheduled(x, today));
@@ -313,7 +314,7 @@ function renderSetup(prefill = state.cfg) {
     h("label", { for: "s-token", text: "Token" }), token,
     err,
     h("div", { class: "actions" },
-      state.cfg ? h("button", { class: "btn", type: "button", text: "Cancelar", onclick: render }) : null,
+      state.cfg ? h("button", { class: "btn", type: "button", text: "Cancelar", onclick: closeSetup }) : null,
       saveBtn));
   async function save() {
     const r = repo.value.trim();
@@ -337,10 +338,17 @@ function renderSetup(prefill = state.cfg) {
     state.cfg = { repo: r, token: t };
     localStorage.setItem(KEY_CFG, JSON.stringify(state.cfg));
     state.status = "idle";
+    state.inSetup = false;
     render();
     sync();
   }
+  state.inSetup = !!state.cfg;
   root.replaceChildren(form);
+}
+function closeSetup() {
+  state.inSetup = false;
+  state.saveSeq++; // descarta un 'Validando…' en vuelo
+  render();
 }
 function openSetup() {
   renderSetup(state.cfg);
