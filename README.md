@@ -21,13 +21,21 @@ guardan solo en el teléfono (`localStorage`).
 4. **Expiration**: 1 año.
 5. Genera el token, cópialo y pégalo en la app junto con el repositorio (`usuario/nombre`).
 
-Cuando el token caduque o deje de valer, la barra de sincronización se pone en rojo
-("Token inválido o caducado — toca para arreglar"). Toca la barra, crea un token nuevo y pégalo.
+Cuando el token caduque o deje de valer, la barra de sincronización se invierte (fondo oscuro, borde grueso)
+("⚠ TOKEN CADUCADO — SIN SYNC"). Toca la barra, crea un token nuevo y pégalo.
+
+## Validación del token
+
+Al guardar, la app consulta `GET /repos/{repo}` con el token: 401 = token inválido, 404 = sin acceso a
+ese repo, `permissions.push === false` = solo lectura. Nota: en repos propios `permissions.push` puede
+reflejar el rol de dueño y no el permiso del token, así que la validación no garantiza detectar un token
+de solo lectura. Sin conexión no se guarda nada.
 
 ## Sincronización
 
 - Al abrir, al volver a la app, 2 s después de cada cambio y cada 60 s mientras está visible.
 - Sin conexión todo queda guardado en el teléfono y se sincroniza al volver la red.
+- Cada petición tiene un límite de 15 s. Si el remoto está dañado o es de una versión nueva, no se escribe nada y se muestra el aviso.
 - Solo se escribe en GitHub si hay cambios; los conflictos se resuelven con la fusión de `FORMATO.md`.
 
 ## Desarrollo

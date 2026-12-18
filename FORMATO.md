@@ -53,13 +53,23 @@ JSON con claves ordenadas alfabéticamente en todos los niveles, separadores `,`
 forma canónica es igual. El archivo remoto se escribe en forma canónica.
 
 ## Sincronización (ambos lados)
-1. GET `repos/{owner}/{repo}/contents/habitos.json`. 404 → remoto = vacío, sin `sha`.
+1. GET `repos/{owner}/{repo}/contents/habitos.json`. 404 → remoto = vacío, sin `sha` (si además el repo
+   responde 404, es falta de acceso, no un remoto vacío).
+   Si el remoto no parsea, está vacío, tiene forma inválida (raíz que no es objeto, `habits` ausente, o
+   `habits`/`marks`/`removed` que no son objetos) o su `version` numérica es > 2 → NO escribir (sin PUT),
+   no tocar el local y mostrar el error.
 2. `m = merge(local, remoto)`.
 3. Si `canon(m) != canon(remoto)` → PUT con `content` = base64(UTF-8(canon(m))), `sha` (si había),
    `message` = `"sync: <dispositivo>"`. Solo se escribe si hubo cambios.
 4. Si el PUT responde 409 o 422 (sha viejo): esperar 1 s, 2 s, 4 s y repetir desde 1; máximo 3 reintentos.
 5. Guardar `m` como local. Registrar `lastSyncOk` (epoch ms) o el error.
 6. 401/403 → error "token inválido o caducado", visible para el usuario.
+
+## Capacidad
+La Contents API entrega el contenido en base64 solo hasta 1 MB. En la forma canónica compacta (la que se
+escribe) cada marca ocupa unos 78 bytes (medido), es decir ~13.000 marcas. Con 1 hábito diario son ~35 años;
+con 10 hábitos diarios, ~3,5 años. Cuando se acerque al límite, el plan para v3 es repartir por años
+(sharding anual) o compactar marcas antiguas (ver `ROADMAP.md`).
 
 ## Documento vacío
 `{"version":2,"habits":{},"marks":{},"removed":{}}`
