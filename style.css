@@ -26,6 +26,9 @@
 html, body { margin: 0; background: var(--paper); color: var(--ink); }
 body {
   font: 17px/1.4 Georgia, "Iowan Old Style", "Times New Roman", serif;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
 }
 #app { max-width: 560px; margin: 0 auto; padding: 0 16px 112px; }
@@ -47,9 +50,11 @@ header .progress { color: var(--muted); font-size: 1rem; margin-top: 2px; }
   border: 1px solid var(--line); border-radius: 12px; background: var(--card);
   color: var(--muted); font: 0.9rem system-ui, sans-serif; text-align: left;
 }
-#status.error { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); font-weight: 600; }
+/* Error/token: contraste invertido y borde grueso; se distingue sin color. */
+#status.error { background: var(--ink); color: var(--paper); border: 4px solid var(--ink); font-weight: 700; }
+#status.pending { border: 2px dashed var(--muted); color: var(--ink); }
 #status .sync-now { color: var(--accent); font-weight: 600; }
-#status.error .sync-now { color: var(--warn); }
+#status.error .sync-now { color: var(--paper); text-decoration: underline; }
 
 ul { list-style: none; margin: 0; padding: 0; }
 .habit {
@@ -67,11 +72,12 @@ ul { list-style: none; margin: 0; padding: 0; }
 .habit-name { font-size: 1.1rem; overflow-wrap: anywhere; }
 .habit.done .habit-name { text-decoration: line-through; color: var(--muted); }
 .habit-meta { font: 0.85rem system-ui, sans-serif; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-top: 2px; }
-.dots { display: inline-flex; gap: 4px; }
-.dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--line); }
-.dot.done { background: var(--accent); border-color: var(--accent); }
-.dot.missed { border-color: var(--muted); }
-.dot.off { background: var(--line); border-color: var(--line); opacity: 0.5; }
+.dots { display: inline-flex; gap: 5px; align-items: center; }
+/* Hecho = círculo lleno; perdido = aro vacío; no tocaba = guion corto. */
+.dot { display: inline-block; flex: none; }
+.dot.done { width: 11px; height: 11px; border-radius: 50%; background: var(--ink); border: 2.5px solid var(--ink); }
+.dot.missed { width: 11px; height: 11px; border-radius: 50%; background: transparent; border: 2.5px solid var(--ink); }
+.dot.off { width: 9px; height: 3px; border-radius: 1px; background: var(--muted); }
 
 details { margin-top: 18px; }
 summary { min-height: 48px; display: flex; align-items: center; color: var(--muted); cursor: pointer; font-size: 1rem; }
