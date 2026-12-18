@@ -1,5 +1,5 @@
 // Service worker: cache-first del app shell. Nunca toca api.github.com.
-const CACHE = "habitos-v1";
+const CACHE = "habitos-v2";
 const SHELL = [
   "./",
   "index.html",

@@ -158,7 +158,7 @@ function render() {
     ? h("details", {}, h("summary", { text: `Hoy no toca (${off.length})` }), h("ul", {}, off.map((x) => habitRow(x, false))))
     : null;
 
-  root.replaceChildren(
+  root.replaceChildren(...[
     h("header", {},
       h("div", {},
         h("h1", { text: fecha.charAt(0).toUpperCase() + fecha.slice(1) }),
@@ -168,7 +168,7 @@ function render() {
     list,
     offSection,
     h("button", { class: "fab", type: "button", text: "+ Agregar", onclick: () => openEditor(null) }),
-  );
+  ].filter((x) => x != null));
   renderStatus();
 }
 
