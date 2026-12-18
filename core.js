@@ -88,12 +88,23 @@ export function newId() {
 }
 
 // ---- consultas ----
-export function isDone(doc, habitId, date) {
+// Índice de marcas vivas ("habito|fecha") por documento. Los documentos son inmutables
+// por convención (toda mutación devuelve uno nuevo), así que el índice se cachea.
+const liveCache = new WeakMap();
+function liveIndex(doc) {
+  let idx = doc && typeof doc === "object" ? liveCache.get(doc) : null;
+  if (idx) return idx;
   const d = normalize(doc);
+  idx = new Set();
   for (const [id, m] of Object.entries(d.marks)) {
-    if (m.habit === habitId && m.date === date && !(id in d.removed)) return true;
+    if (!(id in d.removed)) idx.add(`${m.habit}|${m.date}`);
   }
-  return false;
+  if (doc && typeof doc === "object") liveCache.set(doc, idx);
+  return idx;
+}
+
+export function isDone(doc, habitId, date) {
+  return liveIndex(doc).has(`${habitId}|${date}`);
 }
 
 export function isScheduled(habit, date) {
