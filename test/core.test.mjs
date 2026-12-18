@@ -3,10 +3,18 @@ import {
   emptyDoc, merge, canon, isDone, mark, unmark, addHabit, editHabit, deleteHabit,
   isScheduled, streak, week7, visibleHabits, todayStr, newId, addDays, isoWeekday,
 } from "../core.js";
+import {
+  SyncError, syncDoc, b64encode, b64decode, canKeepalive, classifyRepoCheck, checkRepo, retryMinutes,
+} from "../sync.js";
 
 let n = 0;
+const pending = [];
 function t(name, fn) {
-  fn();
+  const r = fn();
+  if (r && typeof r.then === "function") {
+    pending.push(r.then(() => { n++; console.log("ok  -", name); }));
+    return;
+  }
   n++;
   console.log("ok  -", name);
 }
@@ -159,4 +167,164 @@ t("addDays cruza meses y años", () => {
   assert.equal(addDays("2026-03-01", -1), "2026-02-28");
 });
 
+// ---- b64 y fecha local ----
+t("b64: roundtrip con acentos, emoji y > 100 KB", () => {
+  const a = "áéíóú ñ Ñ 🛏️✅";
+  assert.equal(b64decode(b64encode(a)), a);
+  const big = (a + " ").repeat(8000);
+  assert.ok(big.length > 100000);
+  assert.equal(b64decode(b64encode(big)), big);
+});
+
+t("todayStr: 21:30 locales sigue siendo la fecha local", () => {
+  assert.equal(todayStr(new Date(2026, 11, 18, 21, 30)), "2026-12-18");
+  assert.equal(todayStr(new Date(2026, 11, 18, 23, 59, 59)), "2026-12-18");
+});
+
+// ---- sync con fetch falso ----
+const resp = (status, body, headers = {}) => ({
+  status, ok: status >= 200 && status < 300,
+  headers: { get: (k) => (k.toLowerCase() in headers ? headers[k.toLowerCase()] : null) },
+  json: async () => body,
+});
+const remoteFile = (text, sha = "s1") => resp(200, { content: b64encode(text), sha });
+const localDoc = () => mark(mk(), H, T, 10, "m1m1m1m1m1m1");
+
+// fetchFn de GET fijo; registra las llamadas
+function fakeFetch(handler) {
+  const calls = [];
+  const f = async (url, opts = {}) => {
+    calls.push({ url, opts });
+    return handler(url, opts, calls);
+  };
+  f.calls = calls;
+  return f;
+}
+const puts = (f) => f.calls.filter((c) => c.opts.method === "PUT");
+const rejectsKind = async (p, kind, msg) => {
+  try { await p; } catch (e) {
+    assert.ok(e instanceof SyncError, "SyncError");
+    assert.equal(e.kind, kind);
+    if (msg) assert.match(e.message, msg);
+    return;
+  }
+  assert.fail("debía fallar");
+};
+const run = (f, extra = {}) => syncDoc({ repo: "u/r", token: "tk", doc: localDoc(), fetchFn: f, sleep: async () => {}, ...extra });
+
+t("sync: timeout aborta GET colgado", async () => {
+  const f = fakeFetch((url, opts) => new Promise((_, rej) => {
+    opts.signal.addEventListener("abort", () => rej(new Error("abort")));
+  }));
+  await rejectsKind(run(f, { timeoutMs: 20 }), "red", /tiempo agotado/);
+});
+
+t("sync: timeout aborta PUT colgado", async () => {
+  const f = fakeFetch((url, opts) => {
+    if (opts.method === "PUT") return new Promise((_, rej) => opts.signal.addEventListener("abort", () => rej(new Error("x"))));
+    return remoteFile(canon(emptyDoc()));
+  });
+  await rejectsKind(run(f, { timeoutMs: 20 }), "red", /tiempo agotado/);
+});
+
+t("sync: remoto válido se fusiona y se escribe", async () => {
+  const f = fakeFetch((url, opts) => (opts.method === "PUT" ? resp(200, {}) : remoteFile(canon(emptyDoc()))));
+  const r = await run(f);
+  assert.equal(r.wrote, true);
+  assert.equal(puts(f).length, 1);
+});
+
+for (const [nombre, texto] of [
+  ["no parsea", "{no json"], ["vacío", ""], ["raíz array", "[]"], ["raíz null", "null"],
+  ["sin habits", '{"version":2,"marks":{}}'], ["habits array", '{"version":2,"habits":[]}'],
+  ["marks no objeto", '{"version":2,"habits":{},"marks":5}'], ["removed no objeto", '{"version":2,"habits":{},"removed":"x"}'],
+]) {
+  t(`sync: remoto dañado (${nombre}) no hace PUT`, async () => {
+    const f = fakeFetch(() => remoteFile(texto));
+    await rejectsKind(run(f), "remoto", /dañado: no se sobrescribe/);
+    assert.equal(puts(f).length, 0);
+  });
+}
+
+t("sync: version > 2 no hace PUT", async () => {
+  const f = fakeFetch(() => remoteFile('{"version":3,"habits":{},"marks":{},"removed":{}}'));
+  await rejectsKind(run(f), "version", /actualiza la app/);
+  assert.equal(puts(f).length, 0);
+});
+
+t("sync: 429 y 403 con ratelimit-remaining 0 -> limite", async () => {
+  await rejectsKind(run(fakeFetch(() => resp(429, {}))), "limite", /se reintenta más tarde/);
+  await rejectsKind(run(fakeFetch(() => resp(403, {}, { "x-ratelimit-remaining": "0" }))), "limite");
+});
+
+t("sync: límite con Retry-After y con x-ratelimit-reset calcula minutos", async () => {
+  await rejectsKind(run(fakeFetch(() => resp(429, {}, { "retry-after": "125" }))), "limite", /reintento en 3 min/);
+  const now = 1_000_000_000_000;
+  const reset = String(Math.floor(now / 1000) + 600);
+  await rejectsKind(
+    run(fakeFetch(() => resp(403, {}, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset })), { now }),
+    "limite", /reintento en 10 min/);
+  assert.equal(retryMinutes(resp(429, {})), null);
+});
+
+t("sync: 403 sin ratelimit y 401 -> token", async () => {
+  await rejectsKind(run(fakeFetch(() => resp(403, {}))), "token");
+  await rejectsKind(run(fakeFetch(() => resp(403, {}, { "x-ratelimit-remaining": "42" }))), "token");
+  await rejectsKind(run(fakeFetch(() => resp(401, {}))), "token");
+});
+
+t("sync: 404 del archivo + repo 200 -> remoto vacío y se escribe", async () => {
+  const f = fakeFetch((url, opts) => {
+    if (opts.method === "PUT") return resp(201, {});
+    return url.endsWith("/contents/habitos.json") ? resp(404, {}) : resp(200, {});
+  });
+  const r = await run(f);
+  assert.equal(r.wrote, true);
+  assert.equal(f.calls[1].url, "https://api.github.com/repos/u/r");
+  assert.equal(JSON.parse(puts(f)[0].opts.body).sha, undefined);
+});
+
+t("sync: 404 del archivo + repo 404 -> sinacceso, sin PUT", async () => {
+  const f = fakeFetch(() => resp(404, {}));
+  await rejectsKind(run(f), "sinacceso", /Sin acceso al repo de datos/);
+  assert.equal(puts(f).length, 0);
+});
+
+t("sync: keepalive solo con cuerpo < 64 KB", async () => {
+  const mkF = () => fakeFetch((url, opts) => (opts.method === "PUT" ? resp(200, {}) : remoteFile(canon(emptyDoc()))));
+  const f1 = mkF();
+  await run(f1, { keepalive: true });
+  assert.equal(puts(f1)[0].opts.keepalive, true);
+  const f2 = mkF();
+  await run(f2);
+  assert.equal(puts(f2)[0].opts.keepalive, undefined);
+  let big = mk();
+  for (let i = 0; i < 1500; i++) big = mark(big, H, addDays("2020-01-01", i), i, String(i).padStart(12, "0"));
+  const f3 = mkF();
+  await syncDoc({ repo: "u/r", token: "tk", doc: big, fetchFn: f3, keepalive: true });
+  assert.ok(new TextEncoder().encode(puts(f3)[0].opts.body).length >= 65536);
+  assert.equal(puts(f3)[0].opts.keepalive, undefined);
+  assert.equal(canKeepalive("x".repeat(65535)), true);
+  assert.equal(canKeepalive("x".repeat(65536)), false);
+  assert.equal(canKeepalive("ñ".repeat(32768)), false, "mide bytes, no caracteres");
+});
+
+t("classifyRepoCheck", () => {
+  assert.deepEqual(classifyRepoCheck(401, {}), { ok: false, msg: "Token inválido" });
+  assert.equal(classifyRepoCheck(404, {}).msg, "El token no tiene acceso a ese repo");
+  assert.equal(classifyRepoCheck(200, { permissions: { push: false } }).msg, "El token es de solo lectura");
+  assert.equal(classifyRepoCheck(200, { permissions: { push: true } }).ok, true);
+  assert.equal(classifyRepoCheck(200, {}).ok, true);
+  assert.equal(classifyRepoCheck(500, {}).ok, false);
+});
+
+t("checkRepo: sin red lanza red; timeout; clasifica", async () => {
+  await rejectsKind(checkRepo({ repo: "u/r", token: "t", fetchFn: async () => { throw new TypeError("net"); } }), "red");
+  const hang = (u, o) => new Promise((_, rej) => o.signal.addEventListener("abort", () => rej(new Error("x"))));
+  await rejectsKind(checkRepo({ repo: "u/r", token: "t", fetchFn: hang, timeoutMs: 20 }), "red", /tiempo agotado/);
+  const r = await checkRepo({ repo: "u/r", token: "t", fetchFn: async () => resp(200, { permissions: { push: false } }) });
+  assert.equal(r.ok, false);
+});
+
+await Promise.all(pending);
 console.log(`\n${n} pruebas OK`);

@@ -4,11 +4,13 @@ import { canon, merge, emptyDoc, normalize } from "./core.js";
 const API = "https://api.github.com";
 const PATH = "habitos.json";
 const DELAYS = [1000, 2000, 4000];
+export const TIMEOUT_MS = 15000;
+export const KEEPALIVE_MAX = 65536; // bytes: tope de fetch con keepalive
 
 export class SyncError extends Error {
   constructor(kind, message) {
     super(message);
-    this.kind = kind; // "token" | "red" | "http"
+    this.kind = kind; // "token" | "red" | "http" | "version" | "remoto" | "limite" | "sinacceso"
   }
 }
 
@@ -37,53 +39,152 @@ function headers(token) {
   };
 }
 
-function checkAuth(res) {
+const hdr = (res, name) => {
+  try {
+    return (res.headers && res.headers.get && res.headers.get(name)) || null;
+  } catch (e) {
+    return null;
+  }
+};
+
+// Minutos hasta poder reintentar, o null si los headers no se pueden leer.
+export function retryMinutes(res, now = Date.now()) {
+  const ra = Number(hdr(res, "retry-after"));
+  if (hdr(res, "retry-after") !== null && Number.isFinite(ra) && ra >= 0) return Math.max(1, Math.ceil(ra / 60));
+  const rs = Number(hdr(res, "x-ratelimit-reset"));
+  if (hdr(res, "x-ratelimit-reset") !== null && Number.isFinite(rs) && rs > 0) {
+    return Math.max(1, Math.ceil((rs * 1000 - now) / 60000));
+  }
+  return null;
+}
+
+function checkAuth(res, now) {
+  const limited = res.status === 429 || (res.status === 403 && hdr(res, "x-ratelimit-remaining") === "0");
+  if (limited) {
+    const min = retryMinutes(res, now);
+    throw new SyncError(
+      "limite",
+      min === null ? "Límite de GitHub: se reintenta más tarde" : `Límite de GitHub: reintento en ${min} min`
+    );
+  }
   if (res.status === 401 || res.status === 403) {
     throw new SyncError("token", "Token inválido o caducado");
   }
 }
 
-async function fetchRemote(url, token, f) {
-  let res;
+// fetch con tiempo máximo; si readJson, el cuerpo también se lee dentro del plazo.
+async function call(f, url, opts, timeoutMs, readJson) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    res = await f(url, { headers: headers(token), cache: "no-store" });
+    const res = await f(url, { ...opts, signal: ctl.signal });
+    let json = null;
+    if (readJson && res.ok) json = await res.json();
+    return { res, json };
   } catch (e) {
+    if (ctl.signal.aborted) throw new SyncError("red", "Sin conexión (tiempo agotado)");
     throw new SyncError("red", "Sin conexión");
+  } finally {
+    clearTimeout(timer);
   }
-  checkAuth(res);
-  if (res.status === 404) return { doc: emptyDoc(), sha: null };
-  if (!res.ok) throw new SyncError("http", `Error ${res.status} al leer`);
-  const j = await res.json();
-  let doc;
+}
+
+const BAD_REMOTE = "habitos.json remoto dañado: no se sobrescribe";
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// Valida el JSON crudo del remoto antes de normalizar. Lanza SyncError.
+export function parseRemote(text) {
+  let raw;
   try {
-    doc = normalize(JSON.parse(b64decode(j.content || "")));
+    if (!text || !text.trim()) throw new Error("vacío");
+    raw = JSON.parse(text);
   } catch (e) {
-    throw new SyncError("http", "habitos.json remoto no es válido");
+    throw new SyncError("remoto", BAD_REMOTE);
   }
-  return { doc, sha: j.sha };
+  if (!isObj(raw)) throw new SyncError("remoto", BAD_REMOTE);
+  if (typeof raw.version === "number" && raw.version > 2) {
+    throw new SyncError("version", "Datos de una versión nueva: actualiza la app");
+  }
+  if (!isObj(raw.habits)) throw new SyncError("remoto", BAD_REMOTE);
+  for (const k of ["marks", "removed"]) {
+    if (k in raw && !isObj(raw[k])) throw new SyncError("remoto", BAD_REMOTE);
+  }
+  return normalize(raw);
+}
+
+async function fetchRemote(url, repoUrl, token, f, timeoutMs, now) {
+  const opts = { headers: headers(token), cache: "no-store" };
+  const { res, json: j } = await call(f, url, opts, timeoutMs, true);
+  checkAuth(res, now);
+  if (res.status === 404) {
+    // ¿falta el archivo (remoto vacío) o no hay acceso al repo?
+    const r2 = await call(f, repoUrl, opts, timeoutMs, false);
+    checkAuth(r2.res, now);
+    if (r2.res.status === 404) throw new SyncError("sinacceso", "Sin acceso al repo de datos");
+    if (!r2.res.ok) throw new SyncError("http", `Error ${r2.res.status} al leer`);
+    return { doc: emptyDoc(), sha: null };
+  }
+  if (!res.ok) throw new SyncError("http", `Error ${res.status} al leer`);
+  let text;
+  try {
+    text = b64decode((j && j.content) || "");
+  } catch (e) {
+    throw new SyncError("remoto", BAD_REMOTE);
+  }
+  return { doc: parseRemote(text), sha: j.sha };
+}
+
+// true si el cuerpo serializado cabe en una petición keepalive (< 64 KB).
+export function canKeepalive(bodyStr) {
+  return new TextEncoder().encode(bodyStr).length < KEEPALIVE_MAX;
+}
+
+// Clasifica la respuesta de GET repos/{repo} al validar un token.
+export function classifyRepoCheck(status, json) {
+  if (status === 401) return { ok: false, msg: "Token inválido" };
+  if (status === 404) return { ok: false, msg: "El token no tiene acceso a ese repo" };
+  if (status === 200) {
+    if (json && json.permissions && json.permissions.push === false) {
+      return { ok: false, msg: "El token es de solo lectura" };
+    }
+    return { ok: true, msg: "" };
+  }
+  return { ok: false, msg: `No se pudo validar el token (error ${status})` };
+}
+
+// Valida token y repo antes de guardar. Lanza SyncError("red") sin conexión.
+export async function checkRepo({ repo, token, fetchFn = fetch, timeoutMs = TIMEOUT_MS }) {
+  const { res } = await call(fetchFn, `${API}/repos/${repo}`, { headers: headers(token), cache: "no-store" }, timeoutMs, false);
+  let json = null;
+  if (res.status === 200) {
+    try { json = await res.json(); } catch (e) { json = null; }
+  }
+  return classifyRepoCheck(res.status, json);
 }
 
 // Devuelve { doc, wrote }. Lanza SyncError.
-export async function syncDoc({ repo, token, doc, fetchFn = fetch, sleep = sleepReal }) {
-  const url = `${API}/repos/${repo}/contents/${PATH}`;
+export async function syncDoc({
+  repo, token, doc, fetchFn = fetch, sleep = sleepReal,
+  timeoutMs = TIMEOUT_MS, keepalive = false, now = Date.now(),
+}) {
+  const repoUrl = `${API}/repos/${repo}`;
+  const url = `${repoUrl}/contents/${PATH}`;
   for (let attempt = 0; ; attempt++) {
-    const remote = await fetchRemote(url, token, fetchFn);
+    const remote = await fetchRemote(url, repoUrl, token, fetchFn, timeoutMs, now);
     const m = merge(doc, remote.doc);
     if (canon(m) === canon(remote.doc)) return { doc: m, wrote: false };
     const body = { message: "sync: telefono", content: b64encode(canon(m)) };
     if (remote.sha) body.sha = remote.sha;
-    let res;
-    try {
-      res = await fetchFn(url, {
-        method: "PUT",
-        headers: { ...headers(token), "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        cache: "no-store",
-      });
-    } catch (e) {
-      throw new SyncError("red", "Sin conexión");
-    }
-    checkAuth(res);
+    const bodyStr = JSON.stringify(body);
+    const opts = {
+      method: "PUT",
+      headers: { ...headers(token), "Content-Type": "application/json" },
+      body: bodyStr,
+      cache: "no-store",
+    };
+    if (keepalive && canKeepalive(bodyStr)) opts.keepalive = true;
+    const { res } = await call(fetchFn, url, opts, timeoutMs, false);
+    checkAuth(res, now);
     if (res.ok) return { doc: m, wrote: true };
     if ((res.status === 409 || res.status === 422) && attempt < DELAYS.length) {
       await sleep(DELAYS[attempt]);
