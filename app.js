@@ -586,7 +586,10 @@ function openTaskEditor(id) {
   function save() {
     const due = df.get();
     if (due === null) return (err.textContent = "Elige una fecha.");
-    const r = P.editTask(state.pdoc, id, { text: text.value, due, prio: pf.get(), tag: tag.value.replace(/^[#\s]+/, "") }, { now: Date.now() });
+    // Solo lo que cambió aquí: si una sync trajo otro cambio con el editor abierto, no se pisa.
+    const campos = { text: text.value, due, prio: pf.get(), tag: tag.value.replace(/^[#\s]+/, "") };
+    for (const k of Object.keys(campos)) if (campos[k] === t[k]) delete campos[k];
+    const r = P.editTask(state.pdoc, id, campos, { now: Date.now() });
     if (r.error) return (err.textContent = ERR_ES[r.error] || "No se pudo guardar.");
     pchange(r);
     dlg.close();
