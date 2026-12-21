@@ -448,6 +448,8 @@ function quickAdd() {
   const df = dateField(state.draft.due === "pick" ? { mode: "pick", date: state.draft.date } : { mode: state.draft.due, date: "" },
     () => { Object.assign(state.draft, { due: df.state().mode, date: df.state().date }); });
   const pf = prioField(state.draft.prio, () => { state.draft.prio = pf.get(); });
+  // Fecha y prioridad aparecen al escribir y se pliegan al agregar (no al perder el foco: movería la lista bajo el dedo).
+  text.addEventListener("input", () => form.classList.add("open"));
   const form = h("form", { class: "padd", onsubmit: (ev) => {
     ev.preventDefault();
     const due = df.get();
@@ -455,13 +457,18 @@ function quickAdd() {
     const r = P.addTask(state.pdoc, { text: text.value, due, prio: pf.get() }, { now: Date.now() });
     if (r.error) return (err.textContent = ERR_ES[r.error] || "No se pudo agregar.");
     err.textContent = "";
-    text.value = "";
-    if (pchange(r)) text.focus();
+    state.draft = { due: "none", date: "", prio: "media" }; // el siguiente no hereda la fecha ni la prioridad
+    if (pchange(r)) {
+      const nuevo = quickAdd();
+      form.replaceWith(nuevo);
+      nuevo.querySelector("#p-text").focus();
+    }
   } },
     h("label", { for: "p-text", text: "Nuevo pendiente" }),
     h("div", { class: "addrow" }, text, h("button", { class: "btn primary", type: "submit", text: "Agregar" })),
-    h("label", { text: "Fecha" }), df.el,
-    h("label", { text: "Prioridad" }), pf.el,
+    h("div", { class: "padd-more" },
+      h("label", { text: "Fecha" }), df.el,
+      h("label", { text: "Prioridad" }), pf.el),
     err);
   return form;
 }

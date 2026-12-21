@@ -141,3 +141,4 @@ input[type="text"], input[type="password"], input[type="time"], input[type="date
 .armed { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); font-weight: 700; }
 .prio-alta { color: var(--warn); font-weight: 700; }
 .dones .btn { width: 100%; margin-top: 4px; }
+.padd:not(.open) .padd-more { display: none; }
