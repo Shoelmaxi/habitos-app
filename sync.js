@@ -2,7 +2,6 @@
 import { canon, merge, emptyDoc, normalize } from "./core.js";
 
 const API = "https://api.github.com";
-const PATH = "habitos.json";
 const DELAYS = [1000, 2000, 4000];
 export const TIMEOUT_MS = 15000;
 export const KEEPALIVE_MAX = 65536; // bytes: tope de fetch con keepalive
@@ -123,7 +122,20 @@ export function parseRemote(text) {
   return normalize(raw);
 }
 
-async function fetchRemote(url, repoUrl, token, f, timeoutMs, now, keepalive = false) {
+// Descriptor del archivo que se sincroniza: ruta, cómo validarlo, fusionarlo y escribirlo.
+// Los hábitos son el valor por defecto; pendientes.json usa otro (ver pendientes-sync.js).
+export const HABITS_FILE = {
+  path: "habitos.json",
+  parse: parseRemote,
+  empty: emptyDoc,
+  merge,
+  canon,
+  tooBig: "habitos.json supera 1 MB: no se sobrescribe (ver ROADMAP)",
+  commit: "sync: telefono",
+  maxBytes: 0, // 0 = sin tope propio al escribir (como hasta ahora)
+};
+
+async function fetchRemote(url, repoUrl, token, f, timeoutMs, now, keepalive = false, file = HABITS_FILE) {
   const opts = { headers: headers(token), cache: "no-store" };
   if (keepalive) opts.keepalive = true; // GET sin cuerpo: siempre cabe
   const { res, json: j } = await call(f, url, opts, timeoutMs, true);
@@ -134,12 +146,12 @@ async function fetchRemote(url, repoUrl, token, f, timeoutMs, now, keepalive = f
     checkAuth(r2.res, now, r2.json);
     if (r2.res.status === 404) throw new SyncError("sinacceso", NO_ACCESS);
     if (!r2.res.ok) throw new SyncError("http", `Error ${r2.res.status} al leer`);
-    return { doc: emptyDoc(), sha: null };
+    return { doc: file.empty(), sha: null };
   }
   if (!res.ok) throw new SyncError("http", `Error ${res.status} al leer`);
   // content vacío con tamaño > 0 (o encoding "none") = archivo > 1 MB: la API no lo entrega
   if (j && !j.content && (j.encoding === "none" || j.size > 0)) {
-    throw new SyncError("capacidad", "habitos.json supera 1 MB: no se sobrescribe (ver ROADMAP)");
+    throw new SyncError("capacidad", file.tooBig);
   }
   let text;
   try {
@@ -147,7 +159,7 @@ async function fetchRemote(url, repoUrl, token, f, timeoutMs, now, keepalive = f
   } catch (e) {
     throw new SyncError("remoto", BAD_REMOTE);
   }
-  return { doc: parseRemote(text), sha: j.sha };
+  return { doc: file.parse(text), sha: j.sha };
 }
 
 // true si el cuerpo serializado cabe en una petición keepalive (< 64 KB).
@@ -181,15 +193,19 @@ export async function checkRepo({ repo, token, fetchFn = fetch, timeoutMs = TIME
 // Devuelve { doc, wrote }. Lanza SyncError.
 export async function syncDoc({
   repo, token, doc, fetchFn = fetch, sleep = sleepReal,
-  timeoutMs = TIMEOUT_MS, keepalive = false, now = Date.now(),
+  timeoutMs = TIMEOUT_MS, keepalive = false, now = Date.now(), file = HABITS_FILE,
 }) {
   const repoUrl = `${API}/repos/${repo}`;
-  const url = `${repoUrl}/contents/${PATH}`;
+  const url = `${repoUrl}/contents/${file.path}`;
   for (let attempt = 0; ; attempt++) {
-    const remote = await fetchRemote(url, repoUrl, token, fetchFn, timeoutMs, now, keepalive);
-    const m = merge(doc, remote.doc);
-    if (canon(m) === canon(remote.doc)) return { doc: m, wrote: false };
-    const body = { message: "sync: telefono", content: b64encode(canon(m)) };
+    const remote = await fetchRemote(url, repoUrl, token, fetchFn, timeoutMs, now, keepalive, file);
+    const m = file.merge(doc, remote.doc);
+    const mCanon = file.canon(m);
+    if (mCanon === file.canon(remote.doc)) return { doc: m, wrote: false };
+    if (file.maxBytes && new TextEncoder().encode(mCanon).length > file.maxBytes) {
+      throw new SyncError("capacidad", file.tooBig);
+    }
+    const body = { message: file.commit, content: b64encode(mCanon) };
     if (remote.sha) body.sha = remote.sha;
     const bodyStr = JSON.stringify(body);
     const opts = {

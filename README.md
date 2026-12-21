@@ -7,6 +7,14 @@ GitHub. El formato de datos está en [`FORMATO.md`](FORMATO.md).
 No lleva ningún repositorio, usuario ni token escrito en el código: se piden la primera vez y se
 guardan solo en el teléfono (`localStorage`).
 
+## Pendientes
+
+La pestaña **Pendientes** es una lista de tareas con fecha y prioridad (grupos Vencidas, Hoy, Esta semana, Próximas
+y Sin fecha, y las Hechas plegadas abajo). Usa el mismo repositorio y token que los hábitos pero su propio archivo,
+`pendientes.json`, con su propia copia local y su propio estado de sincronización: si uno falla, el otro sigue. El
+formato y las reglas de fusión están en [`FORMATO-pendientes.md`](FORMATO-pendientes.md); una copia local dañada
+nunca se pisa ni se toma por vacía.
+
 ## Instalar en Android
 
 1. Abre el enlace de la app (`https://<usuario>.github.io/habitos-app/`) en Chrome.
@@ -42,6 +50,8 @@ de solo lectura. Sin conexión no se guarda nada.
 
 ```
 node test/core.test.mjs      # pruebas de core.js
+node test/pendientes.test.mjs # pruebas de pendientes.js
+node test/cruzado-pendientes.mjs # cruzada de pendientes contra el plugin (Python)
 node test/cruzado.mjs        # prueba cruzada contra el plugin de escritorio (Python)
 python3 -m http.server 8765  # servir en local
 ```

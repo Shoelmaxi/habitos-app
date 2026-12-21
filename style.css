@@ -98,7 +98,7 @@ dialog {
 dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog h2 { margin: 0 0 12px; font-size: 1.25rem; }
 label { display: block; margin: 12px 0 4px; font: 0.9rem system-ui, sans-serif; color: var(--muted); }
-input[type="text"], input[type="password"], input[type="time"] {
+input[type="text"], input[type="password"], input[type="time"], input[type="date"] {
   width: 100%; min-height: 48px; padding: 8px 12px; border-radius: 10px;
   border: 1px solid var(--line); background: var(--card);
 }
@@ -107,7 +107,7 @@ input[type="text"], input[type="password"], input[type="time"] {
   min-width: 44px; min-height: 48px; border-radius: 12px; border: 1.5px solid var(--line);
   background: var(--card); font: 600 1rem system-ui, sans-serif;
 }
-.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.chip[aria-pressed="true"], .chip[aria-checked="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .actions { display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
 .btn {
   flex: 1; min-height: 52px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--line);
@@ -119,3 +119,25 @@ input[type="text"], input[type="password"], input[type="time"] {
 .help { font: 0.9rem/1.5 system-ui, sans-serif; color: var(--muted); }
 .help a { color: var(--accent); }
 .help ol { padding-left: 20px; margin: 8px 0; }
+
+/* ---- pestañas y pendientes ---- */
+.tabs { display: flex; gap: 6px; margin: 4px 0 8px; padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+.tab {
+  flex: 1; min-height: 48px; border: 0; border-radius: 10px; background: transparent;
+  font: 600 1rem system-ui, sans-serif; color: var(--muted);
+}
+.tab[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
+.padd { margin: 4px 0 18px; padding: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+.padd label { margin: 10px 0 4px; }
+.padd label:first-child { margin-top: 0; }
+.padd input[type="date"], dialog input[type="date"] { margin-top: 8px; }
+.addrow { display: flex; gap: 8px; }
+.addrow input { flex: 1; min-width: 0; }
+.addrow .btn { flex: none; min-height: 48px; padding: 0 18px; }
+.group { margin-top: 14px; }
+.group-title { margin: 0 0 8px; font: 700 0.85rem system-ui, sans-serif; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.task .icon-btn.del { flex: none; min-width: 48px; min-height: 48px; padding: 0 8px; font: 600 0.85rem system-ui, sans-serif; }
+.task .icon-btn.del:not(.armed) { font-size: 1.15rem; }
+.armed { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); font-weight: 700; }
+.prio-alta { color: var(--warn); font-weight: 700; }
+.dones .btn { width: 100%; margin-top: 4px; }

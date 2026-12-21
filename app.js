@@ -3,10 +3,15 @@ import {
   isScheduled, streak, week7, visibleHabits, todayStr, validTime,
 } from "./core.js";
 import { syncDoc, checkRepo } from "./sync.js";
+import * as P from "./pendientes.js";
+import { syncPendientes, loadLocal, saveLocal, KEY_PLAST } from "./pendientes-sync.js";
 
 const KEY_DOC = "habitos.doc";
 const KEY_CFG = "habitos.config";
 const KEY_LAST = "habitos.lastSyncOk";
+const KEY_TAB = "pendientes.tab";
+const MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const PRIO_ES = { alta: "alta", media: "media", baja: "baja" };
 const DAY_LABELS = ["L", "M", "X", "J", "V", "S", "D"];
 const WEEKDAYS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
 const DAY_STATE_ES = { done: "hecho", missed: "perdido", off: "no tocaba" };
@@ -14,8 +19,24 @@ const TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 
 const root = document.getElementById("app");
 
+const pLocal = loadLocal(localStorage);
+
 const state = {
   doc: loadDoc(),
+  tab: localStorage.getItem(KEY_TAB) === "pend" ? "pend" : "habits",
+  mounted: null, // qué pantalla está pintada: "habits" | "pend" | "setup"
+  // Pendientes: documento, estado de sync propio y copia local (si está dañada no se toca).
+  pdoc: pLocal.ok ? pLocal.doc : P.emptyDoc(),
+  p: {
+    bad: pLocal.ok ? "" : pLocal.error, // copia local dañada: mensaje
+    status: "idle", statusMsg: "",
+    lastOk: Number(localStorage.getItem(KEY_PLAST)) || 0,
+    saveErr: "",
+  },
+  confirmDel: null, // { id } o { all:true }: borrado de pendientes a la espera del segundo toque
+  confirmTimer: null,
+  doneOpen: false,
+  draft: { due: "none", date: "", prio: "media" }, // selección del formulario rápido
   cfg: loadJSON(KEY_CFG, null),
   today: todayStr(),
   status: "idle", // idle | syncing | pending | token | error
@@ -73,22 +94,9 @@ function scheduleSync(ms) {
   state.timer = setTimeout(() => sync(), ms);
 }
 
-async function sync({ keepalive = false } = {}) {
-  if (!state.cfg) return;
-  clearTimeout(state.timer);
-  state.timer = null;
-  if (state.syncing) {
-    state.rerun = true;
-    return;
-  }
-  if (!navigator.onLine) {
-    state.status = "pending";
-    renderStatus();
-    return;
-  }
-  state.syncing = true;
+// Hábitos: igual que siempre.
+async function syncHabits(keepalive) {
   state.status = "syncing";
-  renderStatus();
   const sent = state.doc;
   try {
     const r = await syncDoc({ repo: state.cfg.repo, token: state.cfg.token, doc: sent, keepalive });
@@ -106,13 +114,69 @@ async function sync({ keepalive = false } = {}) {
       state.status = "error";
       state.statusMsg = e.message || "Error de sincronización";
     }
+  }
+}
+
+// Pendientes: estado propio. Un fallo aquí no frena a los hábitos (y al revés: se llama después, en serie).
+async function syncPend(keepalive) {
+  const p = state.p;
+  if (p.bad) return; // copia local dañada: ni se baja ni se sube nada
+  p.status = "syncing";
+  try {
+    const r = await syncPendientes({
+      repo: state.cfg.repo, token: state.cfg.token, keepalive,
+      getDoc: () => state.pdoc,
+      setDoc: (d) => {
+        const s = saveLocal(localStorage, d);
+        if (!s.ok) throw new Error(s.error);
+        state.pdoc = s.doc;
+      },
+    });
+    p.lastOk = Date.now();
+    localStorage.setItem(KEY_PLAST, String(p.lastOk));
+    p.status = "idle";
+    p.saveErr = "";
+    if (r.dirty) state.rerun = true;
+    render();
+  } catch (e) {
+    if (e.kind === "token") p.status = "token";
+    else if (e.kind === "red") p.status = "pending";
+    else {
+      p.status = "error";
+      p.statusMsg = e.message || "Error de sincronización";
+    }
+  }
+}
+
+async function sync({ keepalive = false } = {}) {
+  if (!state.cfg) return;
+  clearTimeout(state.timer);
+  state.timer = null;
+  if (state.syncing) {
+    state.rerun = true;
+    return;
+  }
+  if (!navigator.onLine) {
+    state.status = "pending";
+    if (!state.p.bad) state.p.status = "pending";
+    renderStatus();
+    return;
+  }
+  state.syncing = true;
+  state.status = "syncing";
+  if (!state.p.bad) state.p.status = "syncing";
+  renderStatus();
+  try {
+    await syncHabits(keepalive);
+    renderStatus();
+    await syncPend(keepalive); // en serie: dos PUT a la vez al mismo repo chocan con 409
   } finally {
     state.syncing = false;
     renderStatus();
   }
   if (state.rerun) {
     state.rerun = false;
-    if (state.status === "idle") {
+    if (state.status === "idle" || state.p.status === "idle") {
       // oculta: los temporizadores se estrangulan, así que se sube ya (best-effort)
       if (document.visibilityState === "hidden") sync({ keepalive: true });
       else scheduleSync(500);
@@ -125,9 +189,9 @@ function flushPending() {
   if (state.timer && state.cfg) sync({ keepalive: true });
 }
 
-function ago() {
-  if (!state.lastOk) return "Aún sin sincronizar";
-  const min = Math.floor((Date.now() - state.lastOk) / 60000);
+function ago(lastOk = state.lastOk) {
+  if (!lastOk) return "Aún sin sincronizar";
+  const min = Math.floor((Date.now() - lastOk) / 60000);
   if (min < 1) return "Sincronizado hace un momento";
   if (min < 60) return `Sincronizado hace ${min} min`;
   const hr = Math.floor(min / 60);
@@ -138,28 +202,44 @@ function ago() {
 function renderStatus() {
   const bar = document.getElementById("status");
   if (!bar) return;
+  const pend = state.tab === "pend";
+  const st = pend ? state.p.status : state.status;
+  const msg = pend ? state.p.statusMsg : state.statusMsg;
   let text, cls = "";
-  if (state.status === "token") {
+  if (pend && state.p.bad) {
+    text = `⚠ ${state.p.bad}`;
+    cls = "error";
+  } else if (pend && state.p.saveErr) {
+    text = `⚠ ${state.p.saveErr}`;
+    cls = "error";
+  } else if (st === "token") {
     text = "⚠ TOKEN CADUCADO — SIN SYNC";
     cls = "error";
-  } else if (state.status === "syncing") text = "Sincronizando…";
-  else if (state.status === "pending" || !navigator.onLine) {
+  } else if (st === "syncing") text = "Sincronizando…";
+  else if (st === "pending" || !navigator.onLine) {
     text = "○ Cambios sin subir";
     cls = "pending";
-  } else if (state.status === "error") {
+  } else if (st === "error") {
     // los mensajes de SyncError ya vienen en español y específicos
-    text = `⚠ ${state.statusMsg}`;
+    text = `⚠ ${msg}`;
     cls = "error";
-  } else text = ago();
+  } else text = ago(pend ? state.p.lastOk : state.lastOk);
   bar.className = cls;
   bar.replaceChildren(h("span", { text }));
-  bar.append(h("span", { class: "sync-now", text: state.status === "token" ? "Tocar para arreglar" : "Sincronizar" }));
+  const tap = st === "token" && !(pend && state.p.bad) ? "Tocar para arreglar" : "Sincronizar";
+  bar.append(h("span", { class: "sync-now", text: tap }));
 }
 
 // ---- vistas ----
 function render() {
   if (!state.cfg) return renderSetup();
   if (state.inSetup) return; // una sync de fondo no debe cerrar el formulario abierto
+  if (state.tab === "pend") return renderPend();
+  renderHabits();
+}
+
+function renderHabits() {
+  state.mounted = "habits";
   const today = state.today;
   const habits = visibleHabits(state.doc);
   const due = habits.filter((x) => isScheduled(x, today));
@@ -183,6 +263,7 @@ function render() {
         h("h1", { text: fecha.charAt(0).toUpperCase() + fecha.slice(1) }),
         h("div", { class: "progress", text: due.length ? `${doneN}/${due.length} hechos` : "" })),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Ajustes", text: "⚙", onclick: openSettings })),
+    tabsBar(),
     bar,
     list,
     offSection,
@@ -221,8 +302,299 @@ function dotsFor(habitId) {
 }
 
 function onStatusTap() {
-  if (state.status === "token") openSetup();
+  const st = state.tab === "pend" ? state.p.status : state.status;
+  if (st === "token") openSetup();
   else sync();
+}
+
+// ---- pestañas ----
+function tabsBar() {
+  const mk = (id, label) =>
+    h("button", {
+      class: "tab", type: "button", role: "tab", id: `tab-${id}`,
+      "aria-selected": String(state.tab === id), text: label,
+      onclick: () => switchTab(id),
+    });
+  return h("div", { class: "tabs", role: "tablist", "aria-label": "Secciones" }, mk("habits", "Hábitos"), mk("pend", "Pendientes"));
+}
+
+function switchTab(tab) {
+  if (state.tab === tab) return;
+  state.tab = tab;
+  try { localStorage.setItem(KEY_TAB, tab); } catch (e) { /* sin espacio: no pasa nada */ }
+  state.mounted = null;
+  render();
+  window.scrollTo(0, 0);
+}
+
+// ---- pendientes ----
+const ERR_ES = {
+  text: "Escribe el pendiente (máximo 500 letras).",
+  due: "La fecha no es válida.",
+  prio: "La prioridad no es válida.",
+  tag: "La etiqueta es muy larga (máximo 40 letras).",
+  nofound: "Ese pendiente ya no existe.",
+  id: "No se pudo crear el pendiente. Prueba otra vez.",
+};
+
+// Aplica una acción de P.* al documento: guarda en el teléfono y programa la subida.
+function pchange(res) {
+  if (!res.changed) return false;
+  if (state.p.bad) return false;
+  const s = saveLocal(localStorage, res.doc);
+  if (s.ok) {
+    state.pdoc = s.doc;
+    state.p.saveErr = "";
+  } else {
+    state.pdoc = res.doc; // se queda en memoria y se avisa
+    state.p.saveErr = s.error;
+  }
+  render();
+  scheduleSync(2000);
+  return true;
+}
+
+function dueLabel(due, hoy) {
+  if (due === "") return "";
+  if (due === hoy) return "Hoy";
+  if (due === P.addDays(hoy, 1)) return "Mañana";
+  const wd = WEEKDAYS[P.isoWeekday(due) - 1];
+  const base = `${wd} ${Number(due.slice(8))} ${MESES[Number(due.slice(5, 7)) - 1]}`;
+  return due.slice(0, 4) === hoy.slice(0, 4) ? base : `${base} ${due.slice(0, 4)}`;
+}
+
+// Selector de fecha: Hoy / Mañana / Elegir / Sin fecha. get() -> "AAAA-MM-DD", "" o null (falta elegir).
+function dateField(init, onChange = () => {}) {
+  let mode = init.mode;
+  const dateIn = h("input", { type: "date", "aria-label": "Fecha", value: init.date || "", class: mode === "pick" ? "" : "hidden" });
+  const defs = [["today", "Hoy"], ["tomorrow", "Mañana"], ["pick", "Elegir"], ["none", "Sin fecha"]];
+  const btns = defs.map(([m, label]) =>
+    h("button", {
+      class: "chip", type: "button", role: "radio", "aria-checked": String(mode === m), text: label,
+      onclick: () => {
+        mode = m;
+        paint();
+        if (m === "pick") dateIn.focus();
+        onChange();
+      },
+    }));
+  function paint() {
+    defs.forEach(([m], i) => btns[i].setAttribute("aria-checked", String(mode === m)));
+    dateIn.classList.toggle("hidden", mode !== "pick");
+  }
+  dateIn.addEventListener("change", onChange);
+  const el = h("div", {}, h("div", { class: "chips", role: "radiogroup", "aria-label": "Fecha" }, btns), dateIn);
+  return {
+    el,
+    state: () => ({ mode, date: dateIn.value }),
+    get() {
+      if (mode === "today") return state.today;
+      if (mode === "tomorrow") return P.addDays(state.today, 1);
+      if (mode === "pick") return P.validDate(dateIn.value) ? dateIn.value : null;
+      return "";
+    },
+  };
+}
+
+function prioField(init, onChange = () => {}) {
+  let val = init;
+  const btns = P.PRIOS.map((p) =>
+    h("button", {
+      class: "chip", type: "button", role: "radio", "aria-checked": String(val === p),
+      text: p.charAt(0).toUpperCase() + p.slice(1),
+      onclick: () => {
+        val = p;
+        P.PRIOS.forEach((q, i) => btns[i].setAttribute("aria-checked", String(val === q)));
+        onChange();
+      },
+    }));
+  return { el: h("div", { class: "chips", role: "radiogroup", "aria-label": "Prioridad" }, btns), get: () => val };
+}
+
+function dueInit(due) {
+  if (due === "") return { mode: "none", date: "" };
+  if (due === state.today) return { mode: "today", date: "" };
+  if (due === P.addDays(state.today, 1)) return { mode: "tomorrow", date: "" };
+  return { mode: "pick", date: due };
+}
+
+function renderPend() {
+  if (state.mounted !== "pend" || !document.getElementById("plist")) mountPend();
+  updatePend();
+}
+
+function mountPend() {
+  state.mounted = "pend";
+  const bar = h("button", { id: "status", type: "button", onclick: onStatusTap });
+  const kids = [
+    h("header", {},
+      h("div", {}, h("h1", { text: "Pendientes" }), h("div", { class: "progress", id: "pcount" })),
+      h("button", { class: "icon-btn", type: "button", "aria-label": "Ajustes", text: "⚙", onclick: openSettings })),
+    tabsBar(),
+    bar,
+  ];
+  if (!state.p.bad) kids.push(quickAdd());
+  kids.push(h("div", { id: "plist" }));
+  root.replaceChildren(...kids);
+}
+
+// Formulario rápido: vive en el DOM mientras se está en la pestaña; la sync solo repinta #plist.
+function quickAdd() {
+  const text = h("input", {
+    type: "text", id: "p-text", autocomplete: "off", enterkeyhint: "done",
+    placeholder: "Escribe un pendiente…", "aria-label": "Nuevo pendiente",
+  });
+  const err = h("div", { class: "err", role: "alert" });
+  const df = dateField(state.draft.due === "pick" ? { mode: "pick", date: state.draft.date } : { mode: state.draft.due, date: "" },
+    () => { Object.assign(state.draft, { due: df.state().mode, date: df.state().date }); });
+  const pf = prioField(state.draft.prio, () => { state.draft.prio = pf.get(); });
+  const form = h("form", { class: "padd", onsubmit: (ev) => {
+    ev.preventDefault();
+    const due = df.get();
+    if (due === null) return (err.textContent = "Elige una fecha.");
+    const r = P.addTask(state.pdoc, { text: text.value, due, prio: pf.get() }, { now: Date.now() });
+    if (r.error) return (err.textContent = ERR_ES[r.error] || "No se pudo agregar.");
+    err.textContent = "";
+    text.value = "";
+    if (pchange(r)) text.focus();
+  } },
+    h("label", { for: "p-text", text: "Nuevo pendiente" }),
+    h("div", { class: "addrow" }, text, h("button", { class: "btn primary", type: "submit", text: "Agregar" })),
+    h("label", { text: "Fecha" }), df.el,
+    h("label", { text: "Prioridad" }), pf.el,
+    err);
+  return form;
+}
+
+const GROUPS = [
+  ["vencidas", "Vencidas"], ["hoy", "Hoy"], ["semana", "Esta semana"], ["proximas", "Próximas"], ["sinfecha", "Sin fecha"],
+];
+
+function updatePend() {
+  const list = document.getElementById("plist");
+  if (!list) return;
+  const count = document.getElementById("pcount");
+  if (state.p.bad) {
+    count.textContent = "";
+    list.replaceChildren(h("p", { class: "empty", text: "Los pendientes no se pueden mostrar ni cambiar hasta arreglar la copia local. No se borró nada." }));
+    renderStatus();
+    return;
+  }
+  const v = P.views(state.pdoc, state.today);
+  const open = GROUPS.reduce((n, [k]) => n + v[k].length, 0);
+  count.textContent = open ? `${open} por hacer` : "";
+  const kids = [];
+  for (const [k, title] of GROUPS) {
+    if (!v[k].length) continue;
+    const hid = `g-${k}`;
+    kids.push(h("section", { class: "group", "aria-labelledby": hid },
+      h("h2", { class: "group-title", id: hid, text: `${title} (${v[k].length})` }),
+      h("ul", {}, v[k].map((t) => taskRow(t)))));
+  }
+  if (!open) {
+    kids.push(h("p", { class: "empty", text: v.hechas.length ? "Todo al día." : "No tienes pendientes. Agrega el primero arriba." }));
+  }
+  if (v.hechas.length) {
+    const askAll = state.confirmDel && state.confirmDel.all;
+    const det = h("details", { class: "dones" }, h("summary", { text: `Hechas (${v.hechas.length})` }),
+      h("ul", {}, v.hechas.map((t) => taskRow(t))),
+      h("button", {
+        class: `btn danger${askAll ? " armed" : ""}`, type: "button",
+        text: askAll ? `¿Seguro? Toca otra vez para borrar ${v.hechas.length}` : "Borrar todas las hechas",
+        onclick: () => {
+          if (askAll) { clearConfirm(); pchange(P.deleteDone(state.pdoc, { now: Date.now() })); }
+          else armConfirm({ all: true });
+        },
+      }));
+    if (state.doneOpen) det.setAttribute("open", "");
+    det.addEventListener("toggle", () => { state.doneOpen = det.open; });
+    kids.push(det);
+  }
+  list.replaceChildren(...kids);
+  renderStatus();
+}
+
+function armConfirm(what) {
+  clearTimeout(state.confirmTimer);
+  state.confirmDel = what;
+  state.confirmTimer = setTimeout(() => { state.confirmDel = null; if (state.tab === "pend") updatePend(); }, 4000);
+  updatePend();
+}
+function clearConfirm() {
+  clearTimeout(state.confirmTimer);
+  state.confirmDel = null;
+}
+
+function taskRow(t) {
+  const askDel = state.confirmDel && state.confirmDel.id === t.id;
+  const check = h("button", {
+    class: "check", type: "button", role: "checkbox", "aria-checked": String(t.done),
+    "aria-label": `${t.done ? "Desmarcar" : "Marcar como hecho"}: ${t.text}`,
+    text: t.done ? "✓" : "",
+    onclick: () => pchange(P.setDone(state.pdoc, t.id, !t.done, { now: Date.now() })),
+  });
+  const due = !t.done ? dueLabel(t.due, state.today) : "";
+  const meta = h("div", { class: "habit-meta" },
+    due ? h("span", { text: due }) : null,
+    t.prio === "alta" ? h("span", { class: "prio-alta", text: "↑ prioridad alta" }) : null,
+    t.prio === "baja" ? h("span", { text: "↓ prioridad baja" }) : null,
+    t.tag ? h("span", { text: `#${t.tag}` }) : null);
+  const body = h("button", {
+    class: "habit-body task-body", type: "button", "aria-label": `Editar: ${t.text}`,
+    onclick: () => openTaskEditor(t.id),
+  }, h("div", { class: "habit-name", text: t.text }), meta);
+  const del = h("button", {
+    class: `icon-btn del${askDel ? " armed" : ""}`, type: "button",
+    "aria-label": askDel ? `Confirmar: borrar ${t.text}` : `Borrar: ${t.text}`,
+    text: askDel ? "¿Borrar?" : "🗑",
+    onclick: () => {
+      if (askDel) { clearConfirm(); pchange(P.deleteTask(state.pdoc, t.id, { now: Date.now() })); }
+      else armConfirm({ id: t.id });
+    },
+  });
+  return h("li", { class: `habit task${t.done ? " done" : ""}` }, check, body, del);
+}
+
+function openTaskEditor(id) {
+  const t = state.pdoc.tasks[id];
+  if (!t || t.deleted === true || state.p.bad) return;
+  const text = h("input", { type: "text", id: "t-text", autocomplete: "off", value: t.text });
+  const tag = h("input", { type: "text", id: "t-tag", autocomplete: "off", autocapitalize: "none", value: t.tag, placeholder: "opcional" });
+  const df = dateField(dueInit(t.due));
+  const pf = prioField(t.prio);
+  const err = h("div", { class: "err", role: "alert" });
+  let askDel = false;
+  const delBtn = h("button", { class: "btn danger", type: "button", text: "Borrar", onclick: del });
+  const dlg = h("dialog", { "aria-label": "Editar pendiente" },
+    h("h2", { text: "Editar pendiente" }),
+    h("label", { for: "t-text", text: "Texto" }), text,
+    h("label", { text: "Fecha" }), df.el,
+    h("label", { text: "Prioridad" }), pf.el,
+    h("label", { for: "t-tag", text: "Etiqueta" }), tag,
+    err,
+    h("div", { class: "actions" },
+      h("button", { class: "btn", type: "button", text: "Cancelar", onclick: () => dlg.close() }),
+      h("button", { class: "btn primary", type: "button", text: "Guardar", onclick: save }),
+      delBtn));
+  function save() {
+    const due = df.get();
+    if (due === null) return (err.textContent = "Elige una fecha.");
+    const r = P.editTask(state.pdoc, id, { text: text.value, due, prio: pf.get(), tag: tag.value.replace(/^[#\s]+/, "") }, { now: Date.now() });
+    if (r.error) return (err.textContent = ERR_ES[r.error] || "No se pudo guardar.");
+    pchange(r);
+    dlg.close();
+  }
+  function del() {
+    if (!askDel) {
+      askDel = true;
+      delBtn.textContent = "¿Seguro? Toca otra vez";
+      return;
+    }
+    pchange(P.deleteTask(state.pdoc, id, { now: Date.now() }));
+    dlg.close();
+  }
+  showDialog(dlg);
+  text.focus();
 }
 
 // ---- diálogo de hábito ----
@@ -343,6 +715,7 @@ function renderSetup(prefill = state.cfg) {
     sync();
   }
   state.inSetup = !!state.cfg;
+  state.mounted = "setup";
   root.replaceChildren(form);
 }
 function closeSetup() {
