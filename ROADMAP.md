@@ -15,7 +15,7 @@
 - Banner de service worker en espera, versión visible y limpiar caché sin borrar token ni cola.
 - Versionado automático de la caché del service worker.
 - Log de diagnóstico.
-- Marcar los últimos 7 días, toast para deshacer y vibración.
+- Vibración al marcar.
 - Shortcuts del manifest.
 - IndexedDB en lugar de `localStorage`.
 - `install.sh` para el plugin.

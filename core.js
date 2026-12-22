@@ -136,6 +136,21 @@ export function week7(doc, habitId, today = todayStr()) {
   return out;
 }
 
+// ¿Se puede marcar ese día? El hábito existe, no está borrado, tocaba y cae en los últimos 7 días.
+export function canMark(doc, habitId, date, today = todayStr()) {
+  const h = normalize(doc).habits[habitId];
+  return !!h && !h.deleted && isScheduled(h, date) && date >= addDays(today, -6) && date <= today;
+}
+
+// Enlace de la notificación (?marcar=<id>&dia=AAAA-MM-DD): { habit, date } o null si no vale.
+export function parseMarkLink(search) {
+  const q = new URLSearchParams(search);
+  const habit = q.get("marcar"), date = q.get("dia");
+  if (!/^[0-9a-f]{12}$/.test(habit || "")) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "") || addDays(date, 0) !== date) return null;
+  return { habit, date };
+}
+
 // Hábitos no borrados, ordenados por hora (sin hora al final) y nombre.
 export function visibleHabits(doc) {
   const d = normalize(doc);

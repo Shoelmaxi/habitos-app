@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   emptyDoc, merge, canon, isDone, mark, unmark, addHabit, editHabit, deleteHabit,
   isScheduled, streak, week7, visibleHabits, todayStr, newId, addDays, isoWeekday,
+  canMark, parseMarkLink,
 } from "../core.js";
 import {
   SyncError, syncDoc, b64encode, b64decode, canKeepalive, classifyRepoCheck, checkRepo, retryMinutes,
@@ -366,6 +367,30 @@ t("checkRepo: sin red lanza red; timeout; clasifica", async () => {
   await rejectsKind(checkRepo({ repo: "u/r", token: "t", fetchFn: hang, timeoutMs: 20 }), "red", /tiempo agotado/);
   const r = await checkRepo({ repo: "u/r", token: "t", fetchFn: async () => resp(200, { permissions: { push: false } }) });
   assert.equal(r.ok, false);
+});
+
+t("canMark: ventana de 7 días", () => {
+  const d = mk();
+  assert.equal(canMark(d, H, T, T), true);
+  assert.equal(canMark(d, H, addDays(T, -6), T), true);
+  assert.equal(canMark(d, H, addDays(T, -7), T), false);
+  assert.equal(canMark(d, H, addDays(T, 1), T), false);
+});
+
+t("canMark: borrado, inexistente, no programado y antes de created", () => {
+  assert.equal(canMark(deleteHabit(mk(), H, 5), H, T, T), false);
+  assert.equal(canMark(mk(), "bbbbbbbbbbbb", T, T), false);
+  assert.equal(canMark(mk("2026-01-01", [1]), H, T, T), false, "viernes no tocaba");
+  assert.equal(canMark(mk(T), H, addDays(T, -1), T), false);
+});
+
+t("parseMarkLink", () => {
+  assert.deepEqual(parseMarkLink(`?marcar=${H}&dia=${T}`), { habit: H, date: T });
+  assert.equal(parseMarkLink(`?marcar=xyz&dia=${T}`), null);
+  assert.equal(parseMarkLink(`?marcar=${H}&dia=2026-02-30`), null);
+  assert.equal(parseMarkLink(`?marcar=${H}`), null);
+  assert.equal(parseMarkLink(`?dia=${T}`), null);
+  assert.equal(parseMarkLink(""), null);
 });
 
 await Promise.all(pending);

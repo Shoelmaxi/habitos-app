@@ -1,6 +1,6 @@
 import {
   addDays, isoWeekday, emptyDoc, merge, canon, normalize, isDone, mark, unmark, addHabit, editHabit, deleteHabit,
-  isScheduled, streak, week7, visibleHabits, todayStr, validTime,
+  isScheduled, streak, week7, visibleHabits, todayStr, validTime, canMark, parseMarkLink,
 } from "./core.js";
 import { syncDoc, checkRepo } from "./sync.js";
 import * as P from "./pendientes.js";
@@ -36,6 +36,8 @@ const state = {
   confirmDel: null, // { id } o { all:true }: borrado de pendientes a la espera del segundo toque
   confirmTimer: null,
   doneOpen: false,
+  offOpen: false, // sección "Hoy no toca" desplegada
+  pendingLink: null, // enlace de aviso a un hábito que aún no llegó por sync
   draft: { due: "none", date: "", prio: "media" }, // selección del formulario rápido
   cfg: loadJSON(KEY_CFG, null),
   today: todayStr(),
@@ -85,6 +87,45 @@ function change(newDoc) {
   saveDoc();
   render();
   scheduleSync(2000);
+}
+
+// ---- aviso breve con "Deshacer" ----
+// Fuera de #app (render() lo reemplaza) y siempre en el DOM, para que se anuncie.
+const toastEl = h("div", { id: "toast", role: "status" });
+document.body.append(toastEl);
+let toastTimer = null;
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastEl.replaceChildren();
+}
+function toast(text, undo) {
+  hideToast();
+  toastEl.append(h("span", { text }));
+  if (undo) toastEl.append(h("button", { type: "button", text: "Deshacer", onclick: () => { hideToast(); undo(); } }));
+  toastTimer = setTimeout(hideToast, 6000);
+}
+
+// " (lun 21)" si no es hoy.
+function daySuffix(date) {
+  return date === state.today ? "" : ` (${WEEKDAYS[isoWeekday(date) - 1]} ${Number(date.slice(8))})`;
+}
+
+// ---- enlace de la notificación: solo marca, nunca desmarca ----
+const LINK_FAIL = "No se pudo marcar desde el aviso";
+function applyLink({ habit, date }) {
+  if (!canMark(state.doc, habit, date, state.today)) return toast(LINK_FAIL);
+  const name = state.doc.habits[habit].name;
+  if (isDone(state.doc, habit, date)) return toast(`Ya estaba marcado: ${name}${daySuffix(date)}`);
+  change(mark(state.doc, habit, date));
+  toast(`Marcado: ${name}${daySuffix(date)}`, () => change(unmark(state.doc, habit, date)));
+}
+
+// Un solo reintento, tras el primer sync de hábitos.
+function retryLink() {
+  const link = state.pendingLink;
+  if (!link) return;
+  state.pendingLink = null;
+  if (state.cfg) applyLink(link);
 }
 
 // ---- sincronización ----
@@ -168,6 +209,7 @@ async function sync({ keepalive = false } = {}) {
   renderStatus();
   try {
     await syncHabits(keepalive);
+    retryLink();
     renderStatus();
     await syncPend(keepalive); // en serie: dos PUT a la vez al mismo repo chocan con 409
   } finally {
@@ -256,6 +298,10 @@ function renderHabits() {
   const offSection = off.length
     ? h("details", {}, h("summary", { text: `Hoy no toca (${off.length})` }), h("ul", {}, off.map((x) => habitRow(x, false))))
     : null;
+  if (offSection) {
+    if (state.offOpen) offSection.setAttribute("open", "");
+    offSection.addEventListener("toggle", () => { state.offOpen = offSection.open; });
+  }
 
   root.replaceChildren(...[
     h("header", {},
@@ -283,22 +329,41 @@ function habitRow(hb, scheduledToday) {
   });
   const meta = h("div", { class: "habit-meta" },
     hb.time ? h("span", { text: hb.time }) : null,
-    h("span", { text: `🔥 ${st} ${st === 1 ? "día" : "días"}` }),
-    dotsFor(hb.id));
+    h("span", { text: `🔥 ${st} ${st === 1 ? "día" : "días"}` }));
   const body = h("button", { class: "habit-body", type: "button", onclick: () => openEditor(hb) },
     h("div", { class: "habit-name", text: hb.name }), meta);
-  return h("li", { class: `habit${done ? " done" : ""}${scheduledToday ? "" : " off"}` }, check, body);
+  return h("li", { class: `habit${done ? " done" : ""}${scheduledToday ? "" : " off"}` }, check, body, weekRow(hb));
 }
 
-function dotsFor(habitId) {
-  const states = week7(state.doc, habitId, state.today);
-  const wrap = h("span", { class: "dots", role: "group", "aria-label": "Últimos 7 días" });
-  states.forEach((st, i) => {
+// Fila de los últimos 7 días: tocar alterna la marca de ese día.
+function weekRow(hb) {
+  const states = week7(state.doc, hb.id, state.today);
+  const days = states.map((st, i) => {
     const date = addDays(state.today, i - 6);
-    const label = `${WEEKDAYS[isoWeekday(date) - 1]} ${Number(date.slice(8))}: ${DAY_STATE_ES[st]}`;
-    wrap.append(h("span", { class: `dot ${st}`, role: "img", title: label, "aria-label": label }));
+    const wd = isoWeekday(date) - 1;
+    const key = `${hb.id}|${date}`;
+    return h("button", {
+      class: `day${date === state.today ? " today" : ""}`, type: "button", role: "checkbox", "data-day": key,
+      "aria-checked": String(st === "done"), disabled: st === "off",
+      "aria-label": `${hb.name}, ${WEEKDAYS[wd]} ${Number(date.slice(8))}: ${DAY_STATE_ES[st]}`,
+      onclick: (ev) => {
+        const focused = document.activeElement === ev.currentTarget;
+        toggleDay(hb, date);
+        if (focused) document.querySelector(`[data-day="${key}"]`)?.focus({ preventScroll: true });
+      },
+    },
+      h("span", { class: "day-letter", "aria-hidden": "true", text: DAY_LABELS[wd] }),
+      h("span", { class: `dot ${st}`, "aria-hidden": "true" }));
   });
-  return wrap;
+  return h("div", { class: "week", role: "group", "aria-label": "Últimos 7 días" }, days);
+}
+
+// Los días pasados avisan y se pueden deshacer; el de hoy no.
+function toggleDay(hb, date) {
+  const was = isDone(state.doc, hb.id, date);
+  const flip = (done) => change(done ? unmark(state.doc, hb.id, date) : mark(state.doc, hb.id, date));
+  flip(was);
+  if (date !== state.today) toast(`${was ? "Desmarcado" : "Marcado"}: ${hb.name}${daySuffix(date)}`, () => flip(!was));
 }
 
 function onStatusTap() {
@@ -747,7 +812,15 @@ function tick() {
 }
 
 function start() {
+  // El enlace se lee una sola vez; se limpia la URL para que recargar no vuelva a marcar.
+  const link = parseMarkLink(location.search);
+  if (new URLSearchParams(location.search).has("marcar")) history.replaceState(null, "", location.pathname);
+  if (link && state.cfg) state.tab = "habits"; // sin tocar la pestaña guardada
   render();
+  if (link && state.cfg) {
+    if (state.doc.habits[link.habit]) applyLink(link);
+    else state.pendingLink = link;
+  }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
   document.addEventListener("visibilitychange", () => {

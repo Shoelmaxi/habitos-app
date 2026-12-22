@@ -7,6 +7,11 @@ GitHub. El formato de datos está en [`FORMATO.md`](FORMATO.md).
 No lleva ningún repositorio, usuario ni token escrito en el código: se piden la primera vez y se
 guardan solo en el teléfono (`localStorage`).
 
+## Marcar
+
+Cada hábito muestra los últimos 7 días: toca cualquiera para marcarlo o desmarcarlo. Abrir la app con
+`?marcar=<id>&dia=AAAA-MM-DD` (el enlace de la notificación) lo deja marcado ese día, con opción de deshacer.
+
 ## Pendientes
 
 La pestaña **Pendientes** es una lista de tareas con fecha y prioridad (grupos Vencidas, Hoy, Esta semana, Próximas
